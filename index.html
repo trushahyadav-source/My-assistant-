@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>My Assistant</title>
+<style>
+:root{--bg:#eef2f5;--ink:#14202b;--mut:#5d6b78;--card:#fff;--line:#d5dde4;--acc:#2f4bff;--hot:#ff9f1c;--user:#14202b}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;background:var(--bg);color:var(--ink);font:16px/1.45 "Avenir Next",system-ui,sans-serif;padding-top:env(safe-area-inset-top)}
+header{display:flex;justify-content:space-between;align-items:center;padding:14px 18px}
+header h1{margin:0;font-size:22px;letter-spacing:-.01em}
+button{font:inherit;color:inherit;border:1px solid var(--line);background:var(--card);border-radius:10px;padding:8px 14px}
+button:focus-visible,input:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#log{flex:1;overflow-y:auto;padding:8px 18px 18px;display:flex;flex-direction:column;gap:10px}
+.m{max-width:86%;padding:10px 14px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}
+.u{align-self:flex-end;background:var(--user);color:#fff;border-bottom-right-radius:4px}
+.a{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-bottom-left-radius:4px}
+.t{align-self:flex-start;color:var(--mut);font-size:13px}
+#bar{display:flex;align-items:center;gap:12px;padding:12px 16px calc(12px + env(safe-area-inset-bottom));background:var(--card);border-top:1px solid var(--line)}
+#txt{flex:1;border:1px solid var(--line);border-radius:22px;padding:12px 16px;font:inherit;background:var(--bg);color:var(--ink)}
+#mic{width:64px;height:64px;border-radius:50%;border:0;background:var(--acc);color:#fff;font-size:26px;padding:0;position:relative}
+#mic.on{background:var(--hot)}
+#mic.on::after{content:"";position:absolute;inset:-8px;border-radius:50%;border:3px solid var(--hot);animation:ring 1.2s ease-out infinite}
+@keyframes ring{from{transform:scale(.85);opacity:1}to{transform:scale(1.25);opacity:0}}
+@media (prefers-reduced-motion:reduce){#mic.on::after{animation:none}}
+#set{display:none;padding:0 18px 12px}
+#set.show{display:grid;gap:8px}
+#set label{display:grid;gap:3px;font-size:13px;color:var(--mut)}
+#set input[type=text]{border:1px solid var(--line);border-radius:8px;padding:9px 10px;font:inherit;color:var(--ink);background:var(--card)}
+#set .row{display:flex;gap:18px;align-items:center;color:var(--ink);font-size:15px}
+</style>
+</head>
+<body>
+<header><h1 id="title">Assistant</h1><button id="gear" aria-label="Settings">Settings</button></header>
+<section id="set">
+  <label>Model server<input type="text" id="url"></label>
+  <label>Model name<input type="text" id="model"></label>
+  <label>Assistant name (also the wake word)<input type="text" id="name"></label>
+  <label>Speech language<input type="text" id="lang"></label>
+  <div class="row"><label class="row"><input type="checkbox" id="voice"> Speak replies</label>
+  <label class="row"><input type="checkbox" id="hands"> Hands-free</label></div>
+</section>
+<main id="log" aria-live="polite"></main>
+<footer id="bar">
+  <input id="txt" placeholder="Type a message" autocomplete="off">
+  <button id="mic" aria-label="Talk">&#127908;</button>
+</footer>
+<script>
+const $=s=>document.querySelector(s);
+const native=!!(window.Capacitor&&Capacitor.isNativePlatform&&Capacitor.isNativePlatform());
+const D={url:'http://192.168.1.10:11434',model:'qwen2.5:7b',name:'Nova',lang:'en-US',voice:true,hands:false};
+const S=Object.assign({},D,JSON.parse(localStorage.getItem('cfg')||'{}'));
+const persist=()=>localStorage.setItem('cfg',JSON.stringify(S));
+let notes=JSON.parse(localStorage.getItem('notes')||'[]');
+let hist=[],loop=false;
+
+/* ---------- UI ---------- */
+function add(c,t){const d=document.createElement('div');d.className='m '+c;d.textContent=t;$('#log').append(d);d.scrollIntoView({block:'end'});}
+function paint(){$('#title').textContent=S.name;for(const k of ['url','model','name','lang'])$('#'+k).value=S[k];$('#voice').checked=S.voice;$('#hands').checked=S.hands;}
+paint();
+$('#gear').onclick=()=>$('#set').classList.toggle('show');
+for(const k of ['url','model','name','lang'])$('#'+k).onchange=e=>{S[k]=e.target.value.trim();persist();paint();};
+$('#voice').onchange=e=>{S.voice=e.target.checked;persist();};
+$('#hands').onchange=e=>{S.hands=e.target.checked;persist();if(S.hands)handsFree();else stopListen();};
+$('#txt').onkeydown=e=>{if(e.key==='Enter'&&e.target.value.trim()){const t=e.target.value.trim();e.target.value='';ask(t);}};
+const mic=on=>$('#mic').classList.toggle('on',on);
+
+/* ---------- Voice ---------- */
+function speak(t){return new Promise(res=>{if(!S.voice||!t){res();return;}speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t.replace(/[*_`#]/g,''));u.lang=S.lang;u.onend=u.onerror=()=>res();speechSynthesis.speak(u);});}
+const SRP=()=>window.Capacitor&&Capacitor.Plugins&&Capacitor.Plugins.SpeechRecognition;
+async function listen(){
+  const P=SRP();
+  if(native&&P){
+    const p=await P.requestPermissions();
+    if(p.speechRecognition!=='granted')throw new Error('Microphone permission is off. Allow it in Android settings.');
+    const r=await P.start({language:S.lang,maxResults:1,partialResults:false,popup:false});
+    return (r.matches&&r.matches[0])||'';
+  }
+  const R=window.SpeechRecognition||window.webkitSpeechRecognition;
+  if(!R)throw new Error('Speech recognition is not supported in this browser. Use Chrome or the Android app.');
+  return new Promise((res,rej)=>{const r=new R();r.lang=S.lang;r.onresult=e=>res(e.results[0][0].transcript);r.onerror=e=>rej(new Error(e.error));r.onend=()=>res('');r.start();});
+}
+function stopListen(){const P=SRP();if(native&&P)P.stop().catch(()=>{});}
+$('#mic').onclick=async()=>{
+  if(S.hands){S.hands=false;persist();paint();stopListen();return;}
+  mic(true);
+  try{const t=await listen();if(t)await ask(t);}catch(e){add('t',e.message);}
+  mic(false);
+};
+async function handsFree(){
+  if(loop)return;loop=true;mic(true);const w=S.name.toLowerCase();
+  while(S.hands){
+    try{
+      const t=(await listen()).toLowerCase().trim();
+      if(t&&t.includes(w)){
+        let cmd=t.split(w).slice(1).join(w).replace(/^[\s,.:!]+/,'');
+        if(!cmd){await speak('Yes?');cmd=await listen();}
+        if(cmd)await ask(cmd);
+      }
+    }catch(e){await new Promise(r=>setTimeout(r,1500));}
+  }
+  loop=false;mic(false);
+}
+
+/* ---------- Tools the model can call ---------- */
+const fn=(name,description,props={},req=[])=>({type:'function',function:{name,description,parameters:{type:'object',properties:props,required:req}}});
+const TOOLS=[
+  fn('get_datetime','Get the current date and time.'),
+  fn('calculate','Evaluate a math expression, e.g. "12*(3+4)".',{expression:{type:'string'}},['expression']),
+  fn('save_note','Save a note or reminder text for the user.',{text:{type:'string'}},['text']),
+  fn('list_notes','List all saved notes.'),
+  fn('set_timer','Start a countdown timer that speaks when finished (works while the app is open).',{seconds:{type:'number'},label:{type:'string'}},['seconds']),
+  fn('web_search','Look up facts on the web (short summaries).',{query:{type:'string'}},['query'])
+];
+const IMPL={
+  get_datetime:()=>new Date().toString(),
+  calculate:({expression})=>{
+    if(!/^[\d\s+\-*/().%^,]+$/.test(expression))return 'Invalid expression';
+    try{return String(Function('"use strict";return ('+expression.replace(/\^/g,'**')+')')());}catch(e){return 'Could not calculate that';}
+  },
+  save_note:({text})=>{notes.push({text,at:new Date().toISOString()});localStorage.setItem('notes',JSON.stringify(notes));return 'Saved.';},
+  list_notes:()=>notes.length?notes.map((n,i)=>(i+1)+'. '+n.text).join('\n'):'No notes yet.',
+  set_timer:({seconds,label})=>{
+    setTimeout(()=>{const m='Timer finished'+(label?': '+label:'.');add('a',m);speak(m);},Number(seconds)*1000);
+    return 'Timer set for '+seconds+' seconds.';
+  },
+  web_search:async({query})=>{
+    const r=await fetch('https://api.duckduckgo.com/?q='+encodeURIComponent(query)+'&format=json&no_html=1&skip_disambig=1');
+    const j=await r.json();
+    const out=[j.AbstractText,...(j.RelatedTopics||[]).slice(0,5).map(t=>t.Text)].filter(Boolean).join('\n');
+    return out||'No results found.';
+  }
+};
+
+/* ---------- Agent loop ---------- */
+async function ask(text){
+  add('u',text);hist.push({role:'user',content:text});
+  const sys={role:'system',content:`You are ${S.name}, a friendly personal voice assistant. Reply briefly and conversationally because answers are spoken aloud. Use tools when they help. Today is ${new Date().toDateString()}.`};
+  for(let i=0;i<5;i++){
+    let message;
+    try{
+      const r=await fetch(S.url.replace(/\/$/,'')+'/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({model:S.model,messages:[sys,...hist.slice(-24)],tools:TOOLS,stream:false})});
+      if(!r.ok)throw new Error('Server replied '+r.status+'. Is the model "'+S.model+'" pulled?');
+      message=(await r.json()).message;
+    }catch(e){add('t','Cannot reach the model at '+S.url+'. '+e.message+' Check Settings and that Ollama is running.');return;}
+    hist.push(message);
+    if(!message.tool_calls||!message.tool_calls.length){add('a',message.content);await speak(message.content);return;}
+    for(const c of message.tool_calls){
+      let a=c.function.arguments;if(typeof a==='string'){try{a=JSON.parse(a);}catch(e){a={};}}
+      add('t','Using '+c.function.name+(a&&Object.keys(a).length?' '+JSON.stringify(a):''));
+      let out;try{out=await IMPL[c.function.name](a||{});}catch(e){out='Error: '+e.message;}
+      hist.push({role:'tool',tool_name:c.function.name,content:String(out)});
+    }
+  }
+  add('t','Stopped after too many tool steps.');
+}
+
+add('a',`Hi, I'm ${S.name}. Open Settings to point me at your Ollama server, then type or tap the mic.`);
+if(S.hands)handsFree();
+</script>
+</body>
+</html>
